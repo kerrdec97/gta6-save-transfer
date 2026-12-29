@@ -24,9 +24,11 @@ PS4_LDFLAGS := -L$(PS4_PAYLOAD_SDK)/target/lib
 PS4_LIBS    := -lkernel -lSceSystemService -lSceUserService
 PS4_SRCS    := src/ps4/main.c src/ps4/http.c src/ps4/worker.c src/ps4/savedata.c
 
-# GTA VI Save Transfer (one-shot PPSA38500 -> PPSA01547)
+# GTA VI Save Transfer (one-shot PPSA38500 -> PPSA01547, and a second ELF for the other direction)
 TRANSFER_VERSION ?= v1.1.0
 TRANSFER_ELF  := gta6-save-transfer.elf
+TRANSFER_BACK_ELF := gta6-save-transfer-to-PPSA38500.elf
+TRANSFER_ELFS := $(TRANSFER_ELF) $(TRANSFER_BACK_ELF)
 TRANSFER_SRCS := src/transfer/transfer_main.c src/ps5/savedata.c src/ps5/chives.c \
                  src/ps5/chives_io.c src/ps5/metadata_layout.c src/ps5/pfs_rebuild.c \
                  src/util.c src/log.c
@@ -37,22 +39,24 @@ TRANSFER_CFLAGS := -O2 -Wall -D_BSD_SOURCE -std=gnu11 -Isrc -Isrc/ps5 -Ithird_pa
 
 SQLITE_FLAGS := -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_WAL -w
 
-transfer: $(TRANSFER_ELF)
+transfer: $(TRANSFER_ELFS)
 
 third_party/sqlite/sqlite3.o: third_party/sqlite/sqlite3.c
 	$(PS5_CC) -O2 -D_BSD_SOURCE -std=gnu11 -I$(PS5_PAYLOAD_SDK)/target/include $(SQLITE_FLAGS) -c -o $@ $<
 
-$(TRANSFER_ELF): $(TRANSFER_SRCS) third_party/sqlite/sqlite3.o
+$(TRANSFER_BACK_ELF): TRANSFER_CFLAGS += -DTRANSFER_TO_PPSA38500
+
+$(TRANSFER_ELFS): $(TRANSFER_SRCS) third_party/sqlite/sqlite3.o
 	$(PS5_CC) $(TRANSFER_CFLAGS) $(PS5_LDFLAGS) -o $@ $^ $(PS5_LIBS)
 
 # A payload built with an older SDK stops without a message on firmware that SDK does not know
 OBJDUMP ?= llvm-objdump-18
-check-elf: $(TRANSFER_ELF)
+check-elf: $(TRANSFER_ELFS)
 	@command -v $(OBJDUMP) >/dev/null || { echo "$(OBJDUMP) not found"; exit 1; }
-	for v in 0x14230000 0x14400000 0x14420000; do \
-	    $(OBJDUMP) -d $(TRANSFER_ELF) | grep -q "\$$$$v" || \
-	    { echo "$(TRANSFER_ELF): the SDK used does not know firmware $$v"; exit 1; }; \
-	done; echo "ELF CHECK: passed"
+	for e in $(TRANSFER_ELFS); do for v in 0x14230000 0x14400000 0x14420000; do \
+	    $(OBJDUMP) -d $$e | grep -q "\$$$$v" || \
+	    { echo "$$e: the SDK used does not know firmware $$v"; exit 1; }; \
+	done; done; echo "ELF CHECK: passed"
 
 # Default: build both
 all: ps5 ps4
@@ -69,6 +73,6 @@ garlic-worker-ps4.elf: $(PS4_SRCS) $(SHARED_SRCS)
 	$(PS4_CC) $(PS4_CFLAGS) $(PS4_LDFLAGS) -o $@ $^ $(PS4_LIBS)
 
 clean:
-	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf $(TRANSFER_ELF) third_party/sqlite/sqlite3.o
+	rm -f garlic-worker-ps5.elf garlic-worker-ps4.elf $(TRANSFER_ELFS) third_party/sqlite/sqlite3.o
 
 .PHONY: all ps5 ps4 transfer check-elf clean

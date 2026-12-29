@@ -1,7 +1,9 @@
 /*
  * GTA VI Save Transfer - one-shot PS5 payload
  * Copies GTA VI save data from PPSA38500 into the existing PPSA01547 save
- * of the same user on the same console.
+ * of the same user on the same console. Built with TRANSFER_TO_PPSA38500 it
+ * copies the other way, from PPSA01547 into PPSA38500; read the two title IDs
+ * below the other way round then.
  *
  * Copyright (C) 2026 kerrdec97
  *
@@ -62,8 +64,13 @@
 #define TRANSFER_VERSION "dev"
 #endif
 
+#ifdef TRANSFER_TO_PPSA38500
+#define SRC_TITLE   "PPSA01547"
+#define DST_TITLE   "PPSA38500"
+#else
 #define SRC_TITLE   "PPSA38500"
 #define DST_TITLE   "PPSA01547"
+#endif
 #define WORK_ROOT   "/data/gta6-save-transfer"
 #define STAGE_DIR   WORK_ROOT "/stage"
 #define BACKUP_ROOT WORK_ROOT "/backup"
@@ -725,7 +732,7 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
         return;
     }
     if (nd <= 0) {
-        notify("User %s has no %s save yet. Start the new version once and save, then run this again.",
+        notify("User %s has no %s save yet. Start that version once and save, then run this again.",
                uid, DST_TITLE);
         (*failed)++;
         return;

@@ -42,6 +42,13 @@ The log is written to `/data/gta6-save-transfer/log.txt`.
 
 Each backup is the untouched encrypted save image as it was before the transfer. To undo the transfer, copy the backup over FTP back to `/user/home/<user>/savedata_prospero/PPSA01547/` under its original name (the part after the timestamp and `_`), with GTA VI closed.
 
+## The other direction
+
+`gta6-save-transfer-to-PPSA38500.elf` does the same the other way round: it copies your **PPSA01547** saves into your existing **PPSA38500** saves. Everything above applies with the two title IDs swapped, so save once into every slot of `PPSA38500` first. Its backups are in `/data/gta6-save-transfer/backup/<user>/PPSA38500/`.
+
+- Send only the file for the direction you want. Running one after the other copies the same progress back.
+- Saves made with a newer game version are not converted. Whether an older `PPSA38500` version loads them is up to the game, so check one save before you play on.
+
 ## Building
 
 Requires LLVM/Clang 18 and the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk), built from its source at commit `ca939c8d983adfce23df9d58d803695452424e3b`, which release builds use (`make DESTDIR=/path/to/ps5-payload-sdk install` in the SDK source). Do not use the SDK's v0.50 release or older: payloads built with it stop without a message on firmware 14.23 and later.
@@ -50,7 +57,7 @@ Requires LLVM/Clang 18 and the [PS5 Payload SDK](https://github.com/ps5-payload-
 make transfer check-elf PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 ```
 
-This produces `gta6-save-transfer.elf`; `check-elf` makes sure that the SDK used knows firmware 14.23, 14.40 and 14.42. Every release ELF is built by GitHub Actions from the tagged source in this repository; the release notes name the commit, and a `.sha256` file is attached.
+This produces `gta6-save-transfer.elf` and `gta6-save-transfer-to-PPSA38500.elf`; `check-elf` makes sure that the SDK used knows firmware 14.23, 14.40 and 14.42. Every release ELF is built by GitHub Actions from the tagged source in this repository; the release notes name the commit, and a `.sha256` file is attached.
 
 The transfer code is in [`src/transfer/transfer_main.c`](src/transfer/transfer_main.c). Everything else under `src/` is the unchanged garlic-worker save engine.
 
