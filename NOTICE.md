@@ -11,9 +11,12 @@ GTA VI Save Transfer is a modified version of **garlic-worker** by earthonion.
 
 - Added `src/transfer/transfer_main.c`: a one-shot payload that copies GTA VI
   save data from PPSA38500 into the existing PPSA01547 save of the same user,
-  using the garlic-worker save engine.
-- `Makefile`: added the `transfer` target that builds `gta6-save-transfer.elf`
-  from the new file and the garlic-worker PS5 save sources (`savedata.c`,
+  using the garlic-worker save engine. Built with `TRANSFER_REVERSE` it copies
+  the other way, as `gta6-save-transfer-PPSA01547-to-PPSA38500.elf`.
+- Added `src/transfer/cow_save.c` and `cow_save.h`: writing into saves that use
+  the PS5's transaction layout, with the console's own library functions.
+- `Makefile`: added the `transfer` target that builds the two payloads
+  from the new files and the garlic-worker PS5 save sources (`savedata.c`,
   `chives.c`, `chives_io.c`, `metadata_layout.c`, `pfs_rebuild.c`, `util.c`,
   `log.c`), with the log written to `/data/gta6-save-transfer/log.txt`.
 - `.github/workflows/build.yml`: replaced with a build of the transfer payload

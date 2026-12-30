@@ -1,7 +1,8 @@
 /*
  * GTA VI Save Transfer - one-shot PS5 payload
  * Copies GTA VI save data from PPSA38500 into the existing PPSA01547 save
- * of the same user on the same console.
+ * of the same user on the same console. Built with TRANSFER_REVERSE it copies
+ * the other way, from PPSA01547 into PPSA38500.
  *
  * Copyright (C) 2026 kerrdec97
  *
@@ -21,20 +22,25 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
- * How it works, per user and per save pair:
- *   1. A copy of the PPSA38500 image is mounted and every file outside
+ * How it works, per user and per save pair (source = the title copied from,
+ * target = the title copied into):
+ *   1. A copy of the source image is mounted and every file outside
  *      sce_sys/ is copied out to a staging folder, keeping owner and mode.
- *   2. The installed PPSA01547 image is backed up to BACKUP_ROOT.
- *   3. A copy of the PPSA01547 image is mounted, its files outside sce_sys/
- *      are replaced by the staged files, and every file is checked.
+ *   2. The installed target image is backed up to BACKUP_ROOT.
+ *   3. A copy of the target image is mounted, its files outside sce_sys/
+ *      are replaced by the staged files, and every file is checked. A target
+ *      with the transaction layout (cow_save.c) is written in a transaction,
+ *      then mounted again and compared byte for byte.
  *   4. Only then is the finished copy written back over the installed
- *      PPSA01547 image (temporary file + rename).
- * sce_sys/ of the PPSA01547 save (keystone, param.sfo, ...) is kept, so the
+ *      target image (temporary file + rename).
+ * Targets with the transaction layout go first and are all prepared before one
+ * of them is replaced. If that fails, nothing changes for that user.
+ * sce_sys/ of the target save (keystone, param.sfo, ...) is kept, so the
  * save keeps its own title, region keystone and account. Only the save's
  * description in param.sfo (MAINTITLE, SUBTITLE, DETAIL,
- * SAVEDATA_LIST_PARAM) is copied from the PPSA38500 save, so the game's load
+ * SAVEDATA_LIST_PARAM) is copied from the source save, so the game's load
  * menu shows the transferred progress.
- * The installed PPSA38500 save is only read.
+ * The installed source save is only read.
  */
 
 #include <stdio.h>
@@ -54,6 +60,7 @@
 
 #include "savedata.h"
 #include "chives_io.h"
+#include "cow_save.h"
 #include "util.h"
 #include "log.h"
 #include "sqlite3.h"
@@ -62,8 +69,13 @@
 #define TRANSFER_VERSION "dev"
 #endif
 
+#ifdef TRANSFER_REVERSE
+#define SRC_TITLE   "PPSA01547"
+#define DST_TITLE   "PPSA38500"
+#else
 #define SRC_TITLE   "PPSA38500"
 #define DST_TITLE   "PPSA01547"
+#endif
 #define WORK_ROOT   "/data/gta6-save-transfer"
 #define STAGE_DIR   WORK_ROOT "/stage"
 #define BACKUP_ROOT WORK_ROOT "/backup"
@@ -252,6 +264,7 @@ static int clear_save_data(const char *mnt) {
 
 /* Copy the staged entries into the mounted target save and check them. */
 static int install_staged(const char *mnt) {
+    int owner_kept = 0, owner_error = 0;
     umask(0);
     for (int i = 0; i < g_entry_count; i++) {
         const entry_t *e = &g_entries[i];
@@ -271,12 +284,21 @@ static int install_staged(const char *mnt) {
                 return -1;
             }
         }
-        if (chown(dp, e->uid, e->gid) < 0 || chmod(dp, e->mode) < 0) {
-            garlic_log("[Transfer] Setting owner/mode on %s failed (errno %d)\n", e->rel, errno);
+        /* The SDK's chown() is a bare system call: an error comes back as a
+         * positive number, without errno. v1.1.0 did not see such errors, so
+         * they are logged and do not stop a transfer that worked before. */
+        int owner = chown(dp, e->uid, e->gid);
+        if (owner == 0) owner_kept++;
+        else owner_error = owner;
+        if (chmod(dp, e->mode) < 0) {
+            garlic_log("[Transfer] Setting mode on %s failed (errno %d)\n", e->rel, errno);
             return -1;
         }
     }
     sync();
+    garlic_log("[Transfer] Owner set on %d of %d entries%s", owner_kept, g_entry_count,
+               owner_error ? "" : "\n");
+    if (owner_error) garlic_log(" (last error %d)\n", owner_error);
 
     /* The PS5 kernel can drop directory entries without failing write(),
      * so check every entry after the copy. */
@@ -294,10 +316,84 @@ static int install_staged(const char *mnt) {
     return 0;
 }
 
+static int same_content(const char *a, const char *b) {
+    static uint8_t ba[65536], bb[65536];
+    int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY);
+    int same = fa >= 0 && fb >= 0;
+    while (same) {
+        ssize_t na = read(fa, ba, sizeof(ba)), nb = read(fb, bb, sizeof(bb));
+        if (na < 0 || na != nb || memcmp(ba, bb, (size_t)na)) same = 0;
+        else if (na == 0) break;
+    }
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+    return same;
+}
+
+static int count_entries(const char *root, const char *rel) {
+    char dir[MAX_PATH_LEN];
+    snprintf(dir, sizeof(dir), "%s%s%s", root, rel[0] ? "/" : "", rel);
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int n = 0;
+    struct dirent *ent;
+    while (n >= 0 && (ent = readdir(d))) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        char child[512], path[MAX_PATH_LEN];
+        if (snprintf(child, sizeof(child), "%s%s%s", rel, rel[0] ? "/" : "", ent->d_name) >=
+            (int)sizeof(child)) {
+            n = -1;
+            break;
+        }
+        if (is_sce_sys(child)) continue;
+        n++;
+        snprintf(path, sizeof(path), "%s/%s", root, child);
+        struct stat st;
+        if (lstat(path, &st) < 0) n = -1;
+        else if (S_ISDIR(st.st_mode)) {
+            int sub = count_entries(root, child);
+            n = sub < 0 ? -1 : n + sub;
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+/* A finished save, mounted again: exactly the staged entries, byte for byte. */
+static int compare_with_stage(const char *mnt) {
+    for (int i = 0; i < g_entry_count; i++) {
+        const entry_t *e = &g_entries[i];
+        char sp[MAX_PATH_LEN], dp[MAX_PATH_LEN];
+        snprintf(sp, sizeof(sp), "%s/%s", STAGE_DIR, e->rel);
+        snprintf(dp, sizeof(dp), "%s/%s", mnt, e->rel);
+        struct stat st;
+        if (lstat(dp, &st) < 0 || (e->is_dir ? !S_ISDIR(st.st_mode)
+                                             : !S_ISREG(st.st_mode) || !same_content(sp, dp))) {
+            garlic_log("[Transfer] %s is not in the finished save as it should be\n", e->rel);
+            return -1;
+        }
+        /* A read-only mount may show files without their write bits. */
+        if ((st.st_mode & 07777) != e->mode)
+            garlic_log("[Transfer] Note: %s has mode %o in the finished save, set was %o\n", e->rel,
+                       (unsigned)(st.st_mode & 07777), (unsigned)e->mode);
+        if ((st.st_mode ^ e->mode) & 07555) return -1;
+        if (st.st_uid != e->uid || st.st_gid != e->gid)
+            garlic_log("[Transfer] Note: %s belongs to %d:%d, in the %s save to %d:%d\n", e->rel,
+                       (int)st.st_uid, (int)st.st_gid, SRC_TITLE, (int)e->uid, (int)e->gid);
+    }
+    int n = count_entries(mnt, "");
+    if (n != g_entry_count) {
+        garlic_log("[Transfer] The finished save has %d entries, expected %d\n", n, g_entry_count);
+        return -1;
+    }
+    garlic_log("[Transfer] The finished save was read back and matches (%d entries)\n", n);
+    return 0;
+}
+
 /* ── Save description (param.sfo) ──────────────────────────────── */
 /* The game's load menu shows each save's description from param.sfo, which
- * stays with the PPSA01547 save. These fields are copied from the PPSA38500
- * save; title ID, account, directory, size and keys are never copied. */
+ * stays with the target save. These fields are copied from the source save;
+ * title ID, account, directory, size and keys are never copied. */
 static const char *const g_label_keys[] = {
     "MAINTITLE", "SUBTITLE", "DETAIL", "SAVEDATA_LIST_PARAM",
 };
@@ -454,10 +550,8 @@ static void log_image(const char *label, const char *img) {
         garlic_log("[Transfer] %s geometry: header not recognised\n", label);
 }
 
-/* Copy an installed image into IMAGE_DIR and mount it, the same way
- * garlic-worker does (PS5PARAM read first, then save_mount). If that fails,
- * try once more under the plain image name and a second mount point. */
-static int mount_copy(const char *label, const image_t *img, char *work, size_t work_sz) {
+/* Copy an installed image into IMAGE_DIR. */
+static int copy_image(const char *label, const image_t *img, char *work, size_t work_sz) {
     mkdir(IMAGE_DIR, 0777);
     snprintf(work, work_sz, "%s/_work_%s", IMAGE_DIR, img->name);
     if (copy_file(img->path, work) < 0) {
@@ -468,6 +562,14 @@ static int mount_copy(const char *label, const image_t *img, char *work, size_t 
     }
     chmod(work, 0755);
     log_image(label, work);
+    return 0;
+}
+
+/* Mount a copy of an installed image, the same way garlic-worker does
+ * (PS5PARAM read first, then save_mount). If that fails, try once more under
+ * the plain image name and a second mount point. */
+static int mount_copy(const char *label, const image_t *img, char *work, size_t work_sz) {
+    if (copy_image(label, img, work, work_sz) < 0) return -1;
     save_set_mount_point(0);
     ps5param_capture_for_image(work);
     int r = save_mount(work);
@@ -509,7 +611,47 @@ static void timestamp(char *out, size_t n) {
     strftime(out, n, "%Y%m%d-%H%M%S", &tmv);
 }
 
-static int transfer_pair(const char *uid, const image_t *src, const image_t *dst) {
+/* Put the staged files into a copy of the target save. The finished copy is
+ * left in work, unmounted. */
+static int write_plain_target(const image_t *dst, char *work, size_t work_sz) {
+    if (mount_copy(DST_TITLE, dst, work, work_sz) != 0) {
+        garlic_log("[Transfer] Mounting the %s save failed\n", DST_TITLE);
+        return -1;
+    }
+    const char *mnt = save_get_mount_point();
+    int ok = clear_save_data(mnt) == 0 && install_staged(mnt) == 0;
+    if (ok) copy_description(mnt);
+    if (save_unmount() != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* The same for a save with the transaction layout. Its param.sfo is kept in
+ * the image header, so its description stays as it was. */
+static int write_cow_target(const image_t *dst, char *work, size_t work_sz) {
+    cow_save_t save;
+    if (cow_ready() < 0 || copy_image(DST_TITLE, dst, work, work_sz) < 0 ||
+        cow_begin(&save, work) < 0) {
+        garlic_log("[Transfer] Mounting the %s save failed\n", DST_TITLE);
+        return -1;
+    }
+    if (clear_save_data(save.mnt) < 0 || install_staged(save.mnt) < 0) {
+        cow_abort(&save);
+        return -1;
+    }
+    if (cow_commit(&save) < 0) return -1;
+    if (cow_open_readonly(&save, work) < 0) return -1;
+    int ok = compare_with_stage(save.mnt) == 0;
+    if (cow_abort(&save) < 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static void temp_name(const image_t *dst, char *out, size_t n) {
+    snprintf(out, n, "%s.gst_tmp", dst->path);
+}
+
+/* Steps 1 to 3 and the temporary file of step 4. The installed target save is
+ * still untouched afterwards; install_pair() replaces it. */
+static int prepare_pair(const char *uid, const image_t *src, const image_t *dst, int cow) {
     char work[MAX_PATH_LEN] = {0};
     int rc = -1;
 
@@ -519,6 +661,10 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     struct stat dst_st;
     if (stat(dst->path, &dst_st) < 0) {
         garlic_log("[Transfer] Target image vanished: %s\n", dst->path);
+        return -1;
+    }
+    if (cow < 0) {
+        garlic_log("[Transfer] Layout of %s not recognised, save left as it is\n", dst->path);
         return -1;
     }
 
@@ -556,19 +702,13 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
     garlic_log("[Transfer] Backup: %s\n", backup);
 
     /* 3. Mount a copy of the target save and replace its data. */
-    if (mount_copy(DST_TITLE, dst, work, sizeof(work)) != 0) {
-        garlic_log("[Transfer] Mounting the %s save failed\n", DST_TITLE);
+    if ((cow ? write_cow_target(dst, work, sizeof(work))
+             : write_plain_target(dst, work, sizeof(work))) < 0)
         goto out;
-    }
-    const char *mnt = save_get_mount_point();
-    int ok = clear_save_data(mnt) == 0 && install_staged(mnt) == 0;
-    if (ok) copy_description(mnt);
-    if (save_unmount() != 0) ok = 0;
-    if (!ok) goto out;
 
     /* 4. Write the finished image back: temporary file, then rename. */
     char tmp[MAX_PATH_LEN];
-    snprintf(tmp, sizeof(tmp), "%s.gst_tmp", dst->path);
+    temp_name(dst, tmp, sizeof(tmp));
     struct stat work_st, tmp_st;
     if (stat(work, &work_st) < 0 || copy_file(work, tmp) < 0 ||
         stat(tmp, &tmp_st) < 0 || tmp_st.st_size != work_st.st_size) {
@@ -576,15 +716,9 @@ static int transfer_pair(const char *uid, const image_t *src, const image_t *dst
         unlink(tmp);
         goto out;
     }
-    chown(tmp, dst_st.st_uid, dst_st.st_gid);
+    int owner = chown(tmp, dst_st.st_uid, dst_st.st_gid);
+    if (owner != 0) garlic_log("[Transfer] Setting the owner of %s failed (%d)\n", tmp, owner);
     chmod(tmp, dst_st.st_mode & 07777);
-    if (rename(tmp, dst->path) < 0) {
-        garlic_log("[Transfer] Replacing %s failed (errno %d)\n", dst->path, errno);
-        unlink(tmp);
-        goto out;
-    }
-    sync();
-    garlic_log("[Transfer] Done: %s\n", dst->path);
     rc = 0;
 
 out:
@@ -593,9 +727,22 @@ out:
     return rc;
 }
 
+static int install_pair(const image_t *dst) {
+    char tmp[MAX_PATH_LEN];
+    temp_name(dst, tmp, sizeof(tmp));
+    if (rename(tmp, dst->path) < 0) {
+        garlic_log("[Transfer] Replacing %s failed (errno %d)\n", dst->path, errno);
+        unlink(tmp);
+        return -1;
+    }
+    sync();
+    garlic_log("[Transfer] Done: %s\n", dst->path);
+    return 0;
+}
+
 /* ── Console save list (savedata.db) ───────────────────────────── */
 /* GTA VI's load menu lists manual saves from the console's save database,
- * not from the save images, so the PPSA01547 rows are given the PPSA38500
+ * not from the save images, so the target's rows are given the source
  * rows' description, list value and date. Nothing else in a row changes. */
 static char g_done_src[MAX_IMAGES][256], g_done_dst[MAX_IMAGES][256];
 static int g_done_count;
@@ -713,6 +860,40 @@ static void note_done(const image_t *src, const image_t *dst, int *done) {
     }
 }
 
+typedef struct { const image_t *src, *dst; int cow; } pair_t;
+
+/* Transaction-layout targets first: all of them are prepared, then all are
+ * installed. If one cannot be prepared nothing is changed for this user, so
+ * that the player save and the manual saves stay from the same version.
+ * Plain targets follow one by one. */
+static void transfer_pairs(const char *uid, pair_t *p, int n, int *done, int *failed) {
+    int bad = 0;
+    for (int i = 0; i < n; i++) p[i].cow = cow_image(p[i].dst->path);
+    for (int i = 0; i < n && !bad; i++)
+        if (p[i].cow == 1 && prepare_pair(uid, p[i].src, p[i].dst, 1) != 0) bad = 1;
+    if (bad) {
+        for (int i = 0; i < n; i++) { /* also what a killed run left behind */
+            char tmp[MAX_PATH_LEN];
+            temp_name(p[i].dst, tmp, sizeof(tmp));
+            if (p[i].cow == 1) unlink(tmp);
+        }
+        garlic_log("[Transfer] User %s: a save could not be prepared, nothing was changed\n", uid);
+        (*failed) += n;
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        if (p[i].cow != 1) continue;
+        if (install_pair(p[i].dst) == 0) note_done(p[i].src, p[i].dst, done);
+        else (*failed)++;
+    }
+    for (int i = 0; i < n; i++) {
+        if (p[i].cow == 1) continue;
+        if (prepare_pair(uid, p[i].src, p[i].dst, p[i].cow) == 0 && install_pair(p[i].dst) == 0)
+            note_done(p[i].src, p[i].dst, done);
+        else (*failed)++;
+    }
+}
+
 static void transfer_user(const char *uid, int *done, int *failed, int *users) {
     char src_dir[MAX_PATH_LEN], dst_dir[MAX_PATH_LEN];
     snprintf(src_dir, sizeof(src_dir), "/user/home/%s/savedata_prospero/%s", uid, SRC_TITLE);
@@ -725,7 +906,7 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
         return;
     }
     if (nd <= 0) {
-        notify("User %s has no %s save yet. Start the new version once and save, then run this again.",
+        notify("User %s has no %s save yet. Start that version once and save, then run this again.",
                uid, DST_TITLE);
         (*failed)++;
         return;
@@ -735,13 +916,13 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
 
     /* Pair saves with the same name. If that leaves exactly one save on each
      * side, pair those two. */
-    int dst_used[MAX_IMAGES] = {0}, src_used[MAX_IMAGES] = {0};
+    int dst_used[MAX_IMAGES] = {0}, src_used[MAX_IMAGES] = {0}, pairs = 0;
+    static pair_t pair[MAX_IMAGES];
     for (int i = 0; i < ns; i++) {
         for (int j = 0; j < nd; j++) {
             if (!dst_used[j] && strcmp(g_src[i].name, g_dst[j].name) == 0) {
                 src_used[i] = dst_used[j] = 1;
-                if (transfer_pair(uid, &g_src[i], &g_dst[j]) == 0) note_done(&g_src[i], &g_dst[j], done);
-                else (*failed)++;
+                pair[pairs++] = (pair_t){&g_src[i], &g_dst[j], 0};
                 break;
             }
         }
@@ -749,10 +930,10 @@ static void transfer_user(const char *uid, int *done, int *failed, int *users) {
     int si = -1, di = -1, src_left = 0, dst_left = 0;
     for (int i = 0; i < ns; i++) if (!src_used[i]) { src_left++; si = i; }
     for (int j = 0; j < nd; j++) if (!dst_used[j]) { dst_left++; di = j; }
-    if (src_left == 1 && dst_left == 1) {
-        if (transfer_pair(uid, &g_src[si], &g_dst[di]) == 0) note_done(&g_src[si], &g_dst[di], done);
-        else (*failed)++;
-    } else if (src_left) {
+    int last_pair = src_left == 1 && dst_left == 1;
+    if (last_pair) pair[pairs++] = (pair_t){&g_src[si], &g_dst[di], 0};
+    transfer_pairs(uid, pair, pairs, done, failed);
+    if (!last_pair && src_left) {
         for (int i = 0; i < ns; i++)
             if (!src_used[i])
                 garlic_log("[Transfer] User %s: no matching %s save for %s, skipped\n",
@@ -809,7 +990,8 @@ int main(void) {
     if (!done && !failed && !users)
         notify("GTA VI Save Transfer: no user has both a %s and a %s save.", SRC_TITLE, DST_TITLE);
     else if (failed)
-        notify("GTA VI Save Transfer: %d done, %d failed. Log: %s/log.txt", done, failed, WORK_ROOT);
+        notify("GTA VI Save Transfer: %d done, %d not transferred. Log: %s/log.txt", done, failed,
+               WORK_ROOT);
     else
         notify("GTA VI Save Transfer: %d save(s) transferred. Backups in %s", done, BACKUP_ROOT);
 

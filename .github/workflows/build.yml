@@ -30,13 +30,13 @@ jobs:
           VERSION="${GITHUB_REF_NAME}"
           case "$GITHUB_REF" in refs/tags/*) ;; *) VERSION="dev-${GITHUB_SHA::7}" ;; esac
           make transfer check-elf PS5_PAYLOAD_SDK=$PWD/ps5-payload-sdk TRANSFER_VERSION="$VERSION"
-          sha256sum gta6-save-transfer.elf | tee gta6-save-transfer.elf.sha256
+          for e in gta6-save-transfer*.elf; do sha256sum "$e" | tee "$e.sha256"; done
       - uses: actions/upload-artifact@v4
         with:
           name: gta6-save-transfer
           path: |
-            gta6-save-transfer.elf
-            gta6-save-transfer.elf.sha256
+            gta6-save-transfer*.elf
+            gta6-save-transfer*.elf.sha256
       - name: Attach to release (tags only)
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         env:
@@ -48,4 +48,4 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --verify-tag $PRE --title "GTA VI Save Transfer $TAG" \
               --notes "Built by GitHub Actions from source tag $TAG (commit ${GITHUB_SHA}). Licensed under GPL-3.0; the complete source is this repository at that tag."
-          gh release upload "$TAG" gta6-save-transfer.elf gta6-save-transfer.elf.sha256 --clobber
+          gh release upload "$TAG" gta6-save-transfer*.elf gta6-save-transfer*.elf.sha256 --clobber
